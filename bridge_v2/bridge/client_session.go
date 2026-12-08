@@ -2379,9 +2379,9 @@ func (c *ClientSession) writeJsonToClient(raw []byte) {
 	if c.log.Trace().Enabled() {
 		c.log.Trace().Bytes("msg", raw).Msg("->CLIENT JSON")
 	}
-	packet := make([]byte, 0, len(raw)+2)
-	packet = append(packet, raw...)
-	packet = append(packet, '\n', '\n')
+	// Copy (never alias raw), then terminate. append sizes the buffer itself, so there is
+	// no explicit len+2 capacity arithmetic for overflow checkers to flag.
+	packet := append(append([]byte(nil), raw...), '\n', '\n')
 	if _, err := c.clientConn.WriteRaw(packet); err != nil {
 		// A write failure here means one of two things:
 		//   1. Teardown is already in progress — Close() has flipped
