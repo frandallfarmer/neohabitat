@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -1362,6 +1363,21 @@ func (c *ClientSession) createUserWithAppearance(fullName string, appearance *ha
 // a doc already in mongo can always log back in, whatever its name.
 var validAvatarName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._'-]{0,31}$`)
 
+// errInvalidAvatarName marks an ensureUserCreated refusal under
+// validAvatarName, so callers can tell "this name may never be born" apart
+// from transient mongo errors. Every login path must END the session on it:
+// in particular the JSON (web client) path must not relay the entercontext to
+// Elko, because a name holding a non-BMP character (emoji: 4-byte UTF-8)
+// kills Elko's UTF-8 decoder ("IOException: bad UTF-8 encoding"), and the
+// resulting EOF looks like an Elko-side outage that the bridge then silently
+// reconnects.
+var errInvalidAvatarName = errors.New("invalid avatar name")
+
+// invalidAvatarNameWhy is the refusal shown to a web client whose new
+// avatar name was refused. Kept in sync with webclient/lib/avatar-name.mjs.
+const invalidAvatarNameWhy = "Avatar names must start with a letter or digit and use only " +
+	"the letters A-Z, digits 0-9, spaces, and . _ ' - (no emoji or accented letters)."
+
 func (c *ClientSession) ensureUserCreated(fullName string) (err error) {
 	c.userRef = fmt.Sprintf("user-%s", strings.Replace(
 		strings.ToLower(fullName), " ", "_", -1))
@@ -1393,7 +1409,7 @@ func (c *ClientSession) ensureUserCreated(fullName string) (err error) {
 		// must look like one a person typed (see validAvatarName).
 		if !validAvatarName.MatchString(fullName) {
 			c.log.Warn().Str("full_name", fmt.Sprintf("%q", fullName)).Msg("Refusing to create user for invalid avatar name")
-			return fmt.Errorf("invalid avatar name %q", fullName)
+			return fmt.Errorf("%w %q", errInvalidAvatarName, fullName)
 		}
 		// A brand-new avatar is being born this session (whether via the
 		// hatchery below or the immediate default create) — the presence alert gets the
@@ -2006,6 +2022,13 @@ func (c *ClientSession) runJsonPassthrough() {
 					continue
 				}
 				if uerr := c.ensureUserCreated(userName); uerr != nil {
+					// A refused new-avatar name ends the session HERE: never relay it to
+					// Elko (see errInvalidAvatarName — emoji kill Elko's decoder).
+					if errors.Is(uerr, errInvalidAvatarName) {
+						c.refuseInvalidAvatarNameLocked()
+						c.stateMu.Unlock()
+						return
+					}
 					c.log.Error().Err(uerr).Str("user", userName).
 						Msg("Could not ensure User created, relaying entercontext anyway")
 				}
@@ -2317,6 +2340,38 @@ func (c *ClientSession) handleElkoMessageJson(raw []byte, msg *ElkoMessage) {
 	c.writeJsonToClient(raw)
 }
 
+// invalidAvatarNameExit is the session-exit message a web client gets when
+// its new avatar name is refused — the same shape as Elko's own forced exit
+// ({"to":"session","op":"exit",...}), which clients already handle.
+func invalidAvatarNameExit() []byte {
+	raw, _ := json.Marshal(map[string]string{
+		"to":      "session",
+		"op":      "exit",
+		"whycode": "badname",
+		"why":     invalidAvatarNameWhy,
+	})
+	return raw
+}
+
+// refuseInvalidAvatarNameLocked ends a JSON-client session whose entercontext
+// named a new avatar that validAvatarName refuses: tell the client why, then
+// tear down WITHOUT relaying anything to Elko and without a silent reconnect.
+// Caller holds stateMu; this takes only closeMutex (via closeChannels).
+func (c *ClientSession) refuseInvalidAvatarNameLocked() {
+	c.log.Warn().Str("user_ref", c.userRef).
+		Msg("Refused new avatar name; ending session without relaying to Elko")
+	c.writeJsonToClient(invalidAvatarNameExit())
+	c.closeMutex.Lock()
+	c.elkoForcedExit = true
+	c.closeMutex.Unlock()
+	// Same ordering as the client-read-error teardown in runJsonPassthrough:
+	// flag teardown BEFORE closing elkoConn so elkoReader reads its unblock as
+	// teardown, not as an Elko outage to recover from.
+	c.closeChannels()
+	_ = c.elkoConn.Close()
+	go c.Close()
+}
+
 // writeJsonToClient writes a raw JSON line to the client connection
 // followed by \n\n. Bypasses the Habitat-level escape that clientConn.Write
 // applies (JSON clients don't use it).
@@ -2324,9 +2379,9 @@ func (c *ClientSession) writeJsonToClient(raw []byte) {
 	if c.log.Trace().Enabled() {
 		c.log.Trace().Bytes("msg", raw).Msg("->CLIENT JSON")
 	}
-	packet := make([]byte, 0, len(raw)+2)
-	packet = append(packet, raw...)
-	packet = append(packet, '\n', '\n')
+	// Copy (never alias raw), then terminate. append sizes the buffer itself, so there is
+	// no explicit len+2 capacity arithmetic for overflow checkers to flag.
+	packet := append(append([]byte(nil), raw...), '\n', '\n')
 	if _, err := c.clientConn.WriteRaw(packet); err != nil {
 		// A write failure here means one of two things:
 		//   1. Teardown is already in progress — Close() has flipped

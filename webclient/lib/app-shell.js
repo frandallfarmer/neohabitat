@@ -487,7 +487,14 @@ export async function createClientShell(adapter) {
     if (SOUND_TRACE) console.log("[sound-trace] Connect: world client registered (behavior sound/chore)")
     status.value = { kind: "", text: `connecting to ${ws}…` }
     let gotMsg = false
+    // Why the server ended the session, if it said ({to:"session", op:"exit", why}) — e.g. the
+    // bridge refusing a new avatar name (whycode "badname"). Shown instead of a bare "disconnected".
+    let exitWhy = ""
     const applyInbound = (m) => {
+      if (m.op === "exit" && m.to === "session") {
+        exitWhy = typeof m.why === "string" ? m.why : ""
+        return
+      }
       // AUTO_TELEPORT_$: elko's "you've been teleported, finish the move" notice for
       // server-initiated transits (accept-invite, magic items, turfsetting). The C64 firmware
       // replies NEWREGION direction=AUTO_TELEPORT_DIR (4); elko then reads the pre-saved
@@ -570,7 +577,9 @@ export async function createClientShell(adapter) {
       onClose: () => {
         status.value = {
           kind: "error",
-          text: gotMsg
+          text: exitWhy
+            ? exitWhy
+            : gotMsg
             ? "disconnected"
             : "WebSocket closed with no data — is bridge_v2 up? (docker compose up -d bridge_v2)",
         }
