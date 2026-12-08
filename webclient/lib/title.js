@@ -18,6 +18,7 @@ import { h } from "preact"
 import htm from "htm"
 import { useEffect, useRef, useState } from "preact/hooks"
 import { getSoundEngine, ensureGestureAudioContext } from "./sound.js"
+import { avatarNameProblem } from "./avatar-name.mjs"
 
 const html = htm.bind(h)
 
@@ -143,9 +144,10 @@ export const TitleScreen = ({ onProceed, ready = true }) => {
     if (!ready) return
     const ask = (def) => (window.prompt(`Avatar name (${MAX_NAME_LEN} characters max):`, def) ?? "").trim()
     let n = ask(name)
-    while (n && n.length > MAX_NAME_LEN) {
-      window.alert(`Avatar names are ${MAX_NAME_LEN} characters or fewer.`)
-      n = ask(n.slice(0, MAX_NAME_LEN))
+    // Same rule the bridge enforces for new avatars (avatar-name.mjs); re-prompt until it passes.
+    for (let problem; n && (problem = avatarNameProblem(n, MAX_NAME_LEN)); ) {
+      window.alert(problem)
+      n = ask(n.length > MAX_NAME_LEN ? n.slice(0, MAX_NAME_LEN) : n)
     }
     if (!n) return // cancelled or left empty — stay on the title screen
     setName(n)
