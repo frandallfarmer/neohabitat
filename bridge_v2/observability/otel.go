@@ -28,8 +28,9 @@ import (
 	// resource.Merge refuses to merge two resources with conflicting schema
 	// URLs, so a mismatch here is a FATAL error at startup, not a warning.
 	// otel sdk 1.45.0 moved resource.Default() from schema 1.41.0 to 1.43.0.
+	// otel sdk 1.48.0 moved it again, from 1.43.0 to 1.45.0.
 	// See buildResource and TestBuildResource.
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // semconvSchemaURL is the schema URL of the semconv package imported above.
