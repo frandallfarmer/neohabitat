@@ -54,6 +54,9 @@ WalkerBot.on('enteredRegion', (bot, me) => {
   bot.ensureCorporated()
     .then(() => bot.say("Oh hey, I'm a bot that's just wandering around, don't mind me!"))
     .then(() => bot.walkToExit(path[stage++]))
+    // A refused (Elko error) or timed-out transit rejects; without a catch
+    // that's an unhandled rejection, which kills the process on Node >= 15.
+    .catch((err) => log.warn('WalkerBot walk failed: %s', err && err.message ? err.message : err))
 })
 
 WalkerBot.connect()

@@ -297,6 +297,7 @@ function looksLikeBot(name) {
 // so whisper text gets the same treatment as broadcast speech. Re-export
 // the local name to keep the rest of this file unchanged.
 const { sanitizeForC64 } = require('../lib/sage/petscii')
+const { createSingleFlight } = require('../lib/sage/single-flight')
 
 // Parse a movement request from player speech and return a direction word
 // (screen: UP/RIGHT/DOWN/LEFT, or compass: NORTH/EAST/SOUTH/WEST), or null.
@@ -1055,8 +1056,22 @@ SageBot.on('mailArrived', async (bot, msg) => {
   }
 })
 
+// ── tick single-flight ───────────────────────────────────────────────
+// wanderTick and interactTick both drive the avatar. Overlapping, interact
+// sent OPEN/GET for an object in the region wander had just left (Elko:
+// "target object ... not found"). They share one guard: a tick that finds
+// the other running is skipped and retries on its next interval. The guard
+// is held until the tick's work settles — for wander that's newRegion's
+// arrival in the NEW region (its enteredRegion), not just the NEWREGION send.
+const tickGuard = createSingleFlight((name, holder) =>
+  log.debug('%s skipped: %s still running', name, holder))
+
 // ── periodic wander ──────────────────────────────────────────────────
-async function wanderTick() {
+function wanderTick() {
+  return tickGuard.run('wanderTick', wanderTickBody)
+}
+
+async function wanderTickBody() {
   try {
     const humans = SageBot.collectAvatarNoids().filter((a) => !looksLikeBot(a.name))
     if (humans.length > 0) {
@@ -1095,7 +1110,11 @@ const RECENT_COMMENTS_KEEP = 8
 const interactedAt = new Map()                 // ref → ms timestamp
 const recentInteractComments = []              // most recent first
 
-async function interactTick() {
+function interactTick() {
+  return tickGuard.run('interactTick', interactTickBody)
+}
+
+async function interactTickBody() {
   try {
     const objs = awareness.objectsByType(SageBot)
     // Directly in the region (ground, furniture, doors). Skip anything an
@@ -1132,6 +1151,14 @@ async function interactTick() {
     interactedAt.set(objRef, now)
 
     log.info('Interact: %s the %s (ref=%s, noid=%s)', choice.kind, objType, objRef, mod.noid)
+
+    // Re-validate against the live world model right before acting: if the
+    // object (or sage) has left the region since it was chosen, a request
+    // for it can only earn Elko's "target object ... not found".
+    if (!awareness.stillDirectlyInRegion(SageBot, objRef)) {
+      log.info('Interact skipped: %s %s is no longer in this region', objType, objRef)
+      return
+    }
 
     try {
       if (choice.kind === 'sit') {

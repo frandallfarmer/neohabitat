@@ -42,6 +42,12 @@ CurserBot.on('connected', (bot) => {
   bot.gotoContext(Argv.context)
 })
 
+// A refused (Elko error) or timed-out transit rejects; without a catch that's
+// an unhandled rejection, which kills the process on Node >= 15.
+function logWalkFailure(err) {
+  log.warn('CurserBot action failed: %s', err && err.message ? err.message : err)
+}
+
 CurserBot.on('enteredRegion', (bot, me) => {
   bot.ensureCorporated()
   if (bot.getAvatar().mods[0].curse_count <= 0) {
@@ -52,16 +58,19 @@ CurserBot.on('enteredRegion', (bot, me) => {
   if (avatar == null) {
     bot.wait(20000)
       .then(() => bot.walkToRandomExit())
+      .catch(logWalkFailure)
       return
   } else if (avatar.mods[0].curse_type != 0) { 
     bot.wait(20000)
       .then(() => bot.walkToRandomExit())
+      .catch(logWalkFailure)
       return
   } else {
     bot.walkToAvatar(avatar)
       .then(() => bot.touchAvatar(avatar.mods[0].noid))
       .then(() => bot.say("Enjoy the new head!"))
       .then(() => bot.walkToRandomExit())
+      .catch(logWalkFailure)
   }
 })
 
@@ -75,6 +84,7 @@ CurserBot.on('APPEARING_$', (bot, msg) => {
     .then(() => bot.touchAvatar(avatar.mods[0].noid))
     .then(() => bot.say("Enjoy the new head!"))
     .then(() => bot.walkToRandomExit())
+    .catch(logWalkFailure)
 })
 
 CurserBot.connect()

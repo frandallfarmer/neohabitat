@@ -79,6 +79,7 @@ twitchIRC.addListener('message', function(from, to, message) {
   switch(op[0]) {
     case "GO": //i.e. GO RIGHT/LEFT/UP/DOWN or NORTH/SOUTH/EAST/WEST
       TwitchBot.walkToExit(op[1])
+        .catch((err) => log.warn('walkToExit failed: %s', err && err.message ? err.message : err))
       break
     case "POSTURE": //i.e. POSTURE WAVE
       TwitchBot.doPosture(op[1])
