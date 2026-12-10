@@ -273,6 +273,17 @@ function directlyInRegion(bot, obj) {
   return !!(obj && obj._container && regionRef && obj._container === regionRef)
 }
 
+// Re-validate a target by ref against the LIVE world model, right before a
+// request is sent for it: false once the object has left the region (or the
+// whole region was left — changeContext clears the world, so getByRef finds
+// nothing). Guards against acting on a choice made from a stale snapshot.
+function stillDirectlyInRegion(bot, ref) {
+  const world = bot && bot.world
+  if (!world || !ref) return false
+  const rec = world.getByRef(ref)
+  return !!rec && directlyInRegion(bot, rec)
+}
+
 // Immediate non-region container, or null when the object is loose in
 // the region (or its container isn't in the model).
 function immediateContainer(bot, obj) {
@@ -557,6 +568,7 @@ module.exports = {
   owningAvatar,
   carriedByOtherAvatar,
   directlyInRegion,
+  stillDirectlyInRegion,
   HANDS_SLOT,
   HEAD_SLOT,
   MAIL_SLOT,

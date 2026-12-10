@@ -347,15 +347,24 @@ function serialize(work) {
 function deliver(entry) {
   return serialize(async () => {
     if (!inWorld) return { ok: false, error: 'the Oracle is not in-world yet' }
-    const res = await mail.composeAndSendMail(OracleBot, {
-      recipient: entry.recipient,
-      body: entry.body,
-      // Players can mail "to: oracle". Those letters land in our MAIL_SLOT
-      // via check_mail and, once the spare pocket sheet is spent, would
-      // leave us with no blank paper and no way to answer anyone. Read
-      // them and reuse the sheet.
-      drainMail: true,
-    })
+    let res
+    try {
+      res = await mail.composeAndSendMail(OracleBot, {
+        recipient: entry.recipient,
+        body: entry.body,
+        // Players can mail "to: oracle". Those letters land in our MAIL_SLOT
+        // via check_mail and, once the spare pocket sheet is spent, would
+        // leave us with no blank paper and no way to answer anyone. Read
+        // them and reuse the sheet.
+        drainMail: true,
+      })
+    } catch (err) {
+      // A request the server refused (an Elko error, e.g. the sheet is no
+      // longer where we thought) or one that timed out. Record it like any
+      // other failed delivery so the entry is retried on the next drain and
+      // the operator is told "queued", instead of throwing past the outbox.
+      res = { ok: false, error: err.message }
+    }
     for (const letter of res.readLetters || []) {
       relayLetter(letter).catch((err) =>
         log.error(`could not relay a letter to Discord: ${err.message}`))

@@ -82,6 +82,12 @@ class HabiBot {
     this._lastInboundOp = null
     this._lastSuccessAt = Date.now()
     this._pendingReplyOp = null
+    // The request a pending sendForReply is waiting on ({op, to, fail}) and
+    // the region transit a pending newRegion is waiting on ({op, to, fail}).
+    // Used only to route an Elko error message to the waiter (see
+    // _handleElkoError); the reply itself still lands via _pendingReply.
+    this._pendingRequest = null
+    this._pendingTransit = null
     this._resetHistory = []
     // Timeouts that arrive while a reset is already in flight — coalesced,
     // not dropped, so a whole-pipeline stall is visible as a count.
@@ -456,8 +462,16 @@ class HabiBot {
     // Pre-register the arrival listener BEFORE the wire write, so we
     // can't race against an unusually fast server (changeContext +
     // make storm + `you:true` arriving before the .then chain attaches).
+    const sentMsg = { to: 'ME', op: 'NEWREGION', direction: direction }
+    let transit = null
+    const clearTransit = () => {
+      if (!transit) return
+      transit.settled = true
+      if (self._pendingTransit === transit) self._pendingTransit = null
+    }
     const arrivalP = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        clearTransit()
         self._removeOnce('enteredRegion', onArrived)
         // The transit's you:true make never came — the session can't move.
         // Reset it (the caller, e.g. wanderTick, still sees the rejection).
@@ -476,17 +490,38 @@ class HabiBot {
           return
         }
         clearTimeout(timer)
+        clearTransit()
         self._removeOnce('enteredRegion', onArrived)
         self._noteSuccess() // transit completed — recovery counter resets
         resolve()
       }
       self.on('enteredRegion', onArrived)
+      // Elko refused the NEWREGION outright (see _handleElkoError): no
+      // transit is coming, and Elko won't heal it — fail now, no reset.
+      transit = {
+        op: 'NEWREGION',
+        to: null, // filled in after the send substitutes 'ME' → avatar ref
+        fail(err) {
+          clearTimeout(timer)
+          clearTransit()
+          self._removeOnce('enteredRegion', onArrived)
+          reject(err)
+        },
+      }
     })
-    return this.sendWithDelay({
-      to: 'ME',
-      op: 'NEWREGION',
-      direction: direction,
-    }, 10000).then(() => arrivalP)
+    // Keep a send failure from leaving the arrival timer armed (and from
+    // surfacing as a second, unhandled rejection of arrivalP).
+    arrivalP.catch(() => {})
+    return this.sendWithDelay(sentMsg, 10000).then(() => {
+      transit.to = sentMsg.to
+      // Armed only once the write is done, mirroring sendForReply: an error
+      // already in flight from an earlier send can't be blamed on this one.
+      if (!transit.settled) self._pendingTransit = transit
+      return arrivalP
+    }, (err) => {
+      transit.fail(err)
+      throw err
+    })
   }
 
   /**
@@ -1413,17 +1448,30 @@ class HabiBot {
    * reply can't be missed by this ordering — registration happens in a
    * microtask, which always runs before the socket's next data event.
    *
+   * If Elko answers the request with an error message instead of a reply
+   * (e.g. "target object '…' not found" for an object that has left the
+   * region), the Promise rejects IMMEDIATELY with an Error carrying
+   * err.elkoError = true (see _handleElkoError). The session is left alone:
+   * Elko answered, so it is not wedged, and retrying won't heal the
+   * condition. Only genuine silence (no reply at all) hits the timeout and
+   * resets the session.
+   *
    * @param {Object} msg Elko request to send
    * @param {Number} [timeoutMillis] how long to wait for the reply (default 10s)
-   * @returns {Promise<Object>} resolves with the reply JSON, rejects on timeout
+   * @returns {Promise<Object>} resolves with the reply JSON, rejects on Elko
+   *   error (err.elkoError) or timeout
    */
   sendForReply(msg, timeoutMillis) {
     const self = this
     const timeout = typeof timeoutMillis === 'number' ? timeoutMillis : 10000
     return this.send(msg).then(() => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const clearPending = () => {
         if (self._pendingReply === onReply) self._pendingReply = null
+        if (self._pendingRequest === request) self._pendingRequest = null
         self._pendingReplyOp = null
+      }
+      const timer = setTimeout(() => {
+        clearPending()
         // A reply that never arrives in a blocking single-in-flight protocol
         // means the session is wedged — reset it (still reject our caller).
         self.resetSession(`reply:${msg.op}`)
@@ -1431,12 +1479,78 @@ class HabiBot {
       }, timeout)
       function onReply(reply) {
         clearTimeout(timer)
-        self._pendingReplyOp = null
+        clearPending()
         resolve(reply)
+      }
+      // msg.to has already been rewritten by send() ('ME' → the avatar's
+      // ref), so it is the exact ref Elko will name in a not-found error.
+      const request = {
+        op: msg.op,
+        to: msg.to,
+        fail(err) {
+          clearTimeout(timer)
+          clearPending()
+          reject(err)
+        },
       }
       self._pendingReplyOp = msg.op
       self._pendingReply = onReply
+      self._pendingRequest = request
     }))
+  }
+
+  /**
+   * Elko's error message: when the server can't dispatch or handle a
+   * message from us, RoutingActor.processMessage sends
+   *     {to: "error", op: "debug", msg: "error handling message: <exception>"}
+   * on our connection — e.g. "...MessageHandlerException: target object
+   * 'item-x.123' not found" when we address an object that's no longer in
+   * our context. It is NOT a type:"reply" and carries no request id.
+   *
+   * Matching it to a waiter: Elko handles one connection's messages in
+   * order and sends the error synchronously while handling the offending
+   * message, and bots keep a single request in flight (the waiter is
+   * armed only after its own write completes, as for replies). So an
+   * error that arrives while a request is pending belongs to it — with
+   * one tightening: when the error names its target ref ("target object
+   * 'X' not found"), it is only attributed to a waiter whose `to` is X.
+   * Anything that doesn't match (an unsolicited error, an error for a
+   * fire-and-forget send, or for a request that already timed out) is
+   * logged and dropped — never thrown, never assigned to the wrong waiter.
+   *
+   * @param {Object} o the Elko error message
+   * @returns {boolean} true if a waiter was failed
+   */
+  _handleElkoError(o) {
+    const text = String((o && o.msg) || '')
+    const m = /target object '([^']*)' not found/.exec(text)
+    const target = m ? m[1] : null
+    const matches = (w) => !!w && (target === null || w.to === target)
+    let waiter = null
+    let kind = null
+    if (matches(this._pendingRequest)) {
+      waiter = this._pendingRequest
+      kind = 'reply'
+    } else if (matches(this._pendingTransit)) {
+      waiter = this._pendingTransit
+      kind = 'transit'
+    }
+    if (!waiter) {
+      log.warn('bot_session event=elko_error bot=%s attributed=none pending=%s msg=%s',
+        this.username, this._pendingReplyOp || (this._pendingTransit && 'NEWREGION') || 'none', text)
+      return false
+    }
+    log.warn('bot_session event=elko_error bot=%s attributed=%s op=%s to=%s msg=%s',
+      this.username, kind, waiter.op, waiter.to, text)
+    // Elko answered, so the session is alive — this is not a wedge.
+    this._noteSuccess()
+    const err = new Error(`${waiter.op} to ${waiter.to} failed: Elko error: ${text}`)
+    err.elkoError = true
+    err.op = waiter.op
+    err.to = waiter.to
+    err.elkoMsg = text
+    waiter.fail(err)
+    return true
   }
 
   /**
@@ -1721,6 +1835,14 @@ class HabiBot {
         this._noteSuccess() // the server answered us — recovery counter resets
         pending(o)
       }
+      return;
+    }
+
+    // Elko's error message ({to:"error", op:"debug", msg}) — fail the
+    // request it answers right away instead of letting it sit out the
+    // reply timeout (and a needless session reset). Not world state.
+    if (o.to === 'error' && o.op === 'debug') {
+      this._handleElkoError(o)
       return;
     }
 

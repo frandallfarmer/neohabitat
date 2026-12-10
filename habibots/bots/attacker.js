@@ -42,15 +42,23 @@ AttackerBot.on('connected', (bot) => {
   bot.gotoContext(Argv.context)
 })
 
+// A refused (Elko error) or timed-out transit rejects; without a catch that's
+// an unhandled rejection, which kills the process on Node >= 15.
+function logWalkFailure(err) {
+  log.warn('AttackerBot action failed: %s', err && err.message ? err.message : err)
+}
+
 AttackerBot.on('enteredRegion', (bot, me) => {
   var victim = bot.collectAvatarNoids().random()
   if (bot.currentRealm() != "Back4t") {
     bot.newRegion(2)
       .then(() => bot.gotoContext("context-back4t_25"))
+      .catch(logWalkFailure)
       return
   } else if (victim == null) {
     bot.wait(20000)
       .then(() => bot.walkToRandomExit())
+      .catch(logWalkFailure)
       return
   }
 
@@ -61,6 +69,7 @@ AttackerBot.on('enteredRegion', (bot, me) => {
     .then(() => bot.attackAvatar(bot.getNoid(bot.getAvatarNoid()-3).ref, victim.mods[0].noid))
     .then(() => bot.attackAvatar(bot.getNoid(bot.getAvatarNoid()-3).ref, victim.mods[0].noid))
     .then(() => bot.walkToRandomExit())
+    .catch(logWalkFailure)
 })
 
 AttackerBot.on('APPEARING_$', (bot, msg) => {
@@ -73,6 +82,7 @@ AttackerBot.on('APPEARING_$', (bot, msg) => {
     .then(() => bot.attackAvatar(bot.getNoid(bot.getAvatarNoid()-3).ref, msg.noid))
     .then(() => bot.attackAvatar(bot.getNoid(bot.getAvatarNoid()-3).ref, msg.noid))
     .then(() => bot.walkToRandomExit())
+    .catch(logWalkFailure)
 })
 
 AttackerBot.connect()
