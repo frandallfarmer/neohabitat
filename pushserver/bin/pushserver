@@ -123,7 +123,12 @@ const startPushserver = async () => {
 
   // error handler
   app.use(function(err, req, res, next) {
-    log.error('Error caught: %s', err)
+    // 404s are mostly internet scanners; a stack trace for each one floods the log.
+    if (err.status === 404) {
+      log.warn('%s %s 404 Not Found', req.method, req.originalUrl);
+    } else {
+      log.error('Error caught: %s', err);
+    }
     // set locals, only providing error in development
     res.locals.message = err.message;
     res.locals.error = req.app.get('env') === 'development' ? err : {};

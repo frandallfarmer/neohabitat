@@ -18,6 +18,7 @@ hooks/
 .project
 .settings
 *.log
+*.log.1
 *.pyc
 context.*
 dependency-reduced-pom.xml

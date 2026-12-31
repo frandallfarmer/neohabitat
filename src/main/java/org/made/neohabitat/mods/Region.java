@@ -190,25 +190,39 @@ public class Region extends Container implements UserWatcher, ContextMod, Contex
             ghost       = new Ghost(0, 4, 240, 0, 0, false);
             ghost.noid  = GHOST_NOID;
             create_object("Ghost", ghost, this, true);
-            new Thread(announceGhostLater).start();
+            new Thread(announceGhostLater(ghost)).start();
         }
         return ghost;
     }
 
     /**
      * It could be that the ghost is getting created at startup time, which is too soon to send messages to the clients.
+     *
+     * By the time the delay is over the ghost may be gone (the last ghost left or became an avatar again), may have been
+     * replaced by a newer ghost (which has its own announcement pending), or the whole region may have shut down. So
+     * remember exactly which region and ghost this is for, and only announce if that ghost is still there.
+     *
+     * @param ghost The ghost that was just created for this region.
      */
-    protected Runnable announceGhostLater = new Runnable() {
-        @Override
-        public void run() {
-            try {
-                Thread.sleep(1000);
-                announce_object(current_region().noids[GHOST_NOID].object(), current_region());
-            } catch (InterruptedException neverHappens) {
-                Thread.currentThread().interrupt();
+    private Runnable announceGhostLater(final Ghost ghost) {
+        final Region region = this;
+        return new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(1000);
+                    boolean regionIsLive = Region.RefToRegion.get(region.obj_id()) == region;
+                    if (regionIsLive && region.noids[GHOST_NOID] == ghost) {
+                        region.announce_object(ghost.object(), region);
+                    }
+                } catch (Throwable t) {
+                    // Elko exits the JVM on any uncaught exception, so nothing may escape this background thread.
+                    // The ghost can still vanish between the check above and the announcement; that lands here too.
+                    region.trace_msg("Delayed ghost announcement failed:\n%s", region.getTracebackString(t));
+                }
             }
-        }
-    };
+        };
+    }
 
     public void destroyGhost(User from) {
         Ghost ghost = regionGhost();

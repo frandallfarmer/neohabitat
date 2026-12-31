@@ -71,20 +71,33 @@ JVM_ARGS=(
   -DDB.TRACE=true
 )
 
+# The log files below are appended to, so that a restart after a crash keeps the
+# crash output. To bound their growth, a file over ~50MB is moved to <file>.1
+# (replacing the previous one) at startup, before anything is writing to it.
+MAX_LOG_BYTES=$((50 * 1024 * 1024))
+
+function rotate_log() {
+  if [[ -f "$1" ]] && [[ "$(stat -c %s "$1")" -gt "${MAX_LOG_BYTES}" ]]; then
+    mv -f "$1" "$1.1"
+  fi
+}
+
 function start_pushserver() {
+  rotate_log "${GIT_BASE_DIR}/pushserver.log"
   if [[ "${NODE_ENV}" == "production" ]]; then
-    (cd "${GIT_BASE_DIR}/pushserver" && npm run start 2>&1 | tee ../pushserver.log)
+    (cd "${GIT_BASE_DIR}/pushserver" && npm run start 2>&1 | tee -a ../pushserver.log)
   else
-    (cd "${GIT_BASE_DIR}/pushserver" && npm run debug 2>&1 | tee ../pushserver.log)
+    (cd "${GIT_BASE_DIR}/pushserver" && npm run debug 2>&1 | tee -a ../pushserver.log)
   fi
 }
 
 function start_elko_server() {
   mvn package
+  rotate_log elko_server.log
   java "${JVM_ARGS[@]}" \
     -jar ${GIT_BASE_DIR}/target/neohabitat-${VERSION}.jar \
     "${BASE_ARGS[@]}" \
-    "${@}" 2>&1 | tee elko_server.log
+    "${@}" 2>&1 | tee -a elko_server.log
 }
 
 
