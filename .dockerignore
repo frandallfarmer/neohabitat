@@ -28,6 +28,7 @@ db/Text/text-bookofrecords.json
 
 # Build/runtime logs
 *.log
+*.log.1
 
 # bridge_v2 dev artifacts
 bridge_v2/tmp

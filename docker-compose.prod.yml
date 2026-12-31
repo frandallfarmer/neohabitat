@@ -36,6 +36,13 @@ services:
       # so the prod overlay's port list (which compose REPLACES rather
       # than merges) doesn't accidentally drop it.
       - "127.0.0.1:2018:2018"
+    # Keep up to 250MB of this container's output. Overrides the host-wide
+    # default (10m x 3, /etc/docker/daemon.json) for this service only.
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "10"
 
   caddy:
     # HTTPS front on host :443 (see caddy/Caddyfile). Terminates TLS via Let's Encrypt
