@@ -301,7 +301,8 @@ func TestRecover_ForcedExitIsTerminal(t *testing.T) {
 	// Smoking gun: recovery must be a no-op now — no fresh dial, no
 	// re-enter of the dead context. (No loop.)
 	elko.closeAllAccepted()
-	sess.recoverElkoConnection()
+	connGen, _, _ := sess.elkoConnState()
+	sess.recoverElkoConnection(connGen)
 	time.Sleep(300 * time.Millisecond)
 	if got := elko.acceptedCount(); got != 0 {
 		t.Errorf("recovery re-dialed after forced exit (accepts: %d) — must be terminal", got)
