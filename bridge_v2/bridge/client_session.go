@@ -38,12 +38,22 @@ var nextSessionID uint64
 
 const MaxClientMessages = 500
 
+// maxUnprovenElkoReconnects caps how many Elko connections in a row silent
+// recovery may open without one of them getting the avatar into a region.
+// This is a count, not a time limit. See recoverElkoConnection.
+const maxUnprovenElkoReconnects = 5
+
 var ElkoMsgTerminator = []byte("\n\n")
 
 type outboundElkoMessage struct {
 	msg       *ElkoMessage
 	rawJSON   []byte
 	writeDone chan error
+	// connGen, when non-zero, ties the message to one Elko connection:
+	// elkoWriter drops it if that connection has since been replaced. Only
+	// recovery's own entercontext uses it, because each recovery pass sends a
+	// fresh one and a leftover would enter the region twice.
+	connGen uint64
 }
 
 type habiproxyHatcheryStateMessage struct {
@@ -186,6 +196,32 @@ type ClientSession struct {
 	// closeMutex held for cheap reuse of an existing mutex.
 	elkoRecovering bool
 
+	// elkoRecoveryPending records that the CURRENT Elko connection dropped
+	// while a recovery was already running, so the running recovery must do
+	// another pass before it finishes. Guarded by closeMutex.
+	elkoRecoveryPending bool
+
+	// elkoConnGen numbers the Elko connections. Each recovery pass bumps it,
+	// so a late error from a connection already being replaced is recognized
+	// as stale. Guarded by closeMutex.
+	elkoConnGen uint64
+
+	// elkoConnCtx is cancelled when the current connection's elkoWriter must
+	// stop, or has stopped. Unlike a one-shot send on elkoDone, a cancel
+	// cannot be missed by a busy writer. Guarded by closeMutex; read through
+	// elkoConnState.
+	elkoConnCtx    context.Context
+	elkoConnCancel context.CancelFunc
+
+	// elkoUnprovenReconnects counts recovery passes since our avatar last
+	// arrived in a region (`make` with you:true). Guarded by stateMu.
+	elkoUnprovenReconnects int
+
+	// elkoRecoverRegion is the region recovery is trying to re-enter, kept
+	// until the avatar arrives. enterContext wipes nextRegion, so without this
+	// a second pass would fall back to the OLD region. Guarded by stateMu.
+	elkoRecoverRegion string
+
 	// elkoForcedExit is set when Elko sends a session `exit` (e.g.
 	// whycode:"badcontext" when a bot wanders through a dangling region
 	// exit whose target context isn't in the object DB). It makes the
@@ -294,9 +330,32 @@ func (c *ClientSession) closeChannels() {
 	}
 }
 
+// elkoConnState returns the current Elko connection's generation, along with
+// the context (and its cancel) that ends when its elkoWriter stops. The
+// context is created on demand for connections not made by connectToElko
+// (sessions restored after a tableflip).
+func (c *ClientSession) elkoConnState() (uint64, context.Context, context.CancelFunc) {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+	if c.elkoConnCtx == nil {
+		c.elkoConnCtx, c.elkoConnCancel = context.WithCancel(context.Background())
+	}
+	return c.elkoConnGen, c.elkoConnCtx, c.elkoConnCancel
+}
+
+// noteElkoRegionEntered marks the current Elko connection as healthy: Elko has
+// placed our avatar in a region. Caller holds stateMu.
+func (c *ClientSession) noteElkoRegionEntered() {
+	c.elkoUnprovenReconnects = 0
+	c.elkoRecoverRegion = ""
+}
+
 func (c *ClientSession) elkoReader(ready chan<- struct{}) {
 	defer c.elkoWg.Done()
 	defer c.wg.Done()
+	// Read before signalling ready: the launcher waits for that signal, so
+	// this is certain to be our own connection's generation.
+	connGen, _, _ := c.elkoConnState()
 	reader := bufio.NewReader(c.elkoConn)
 	tp := textproto.NewReader(reader)
 	if ready != nil {
@@ -345,7 +404,7 @@ func (c *ClientSession) elkoReader(ready chan<- struct{}) {
 			// session down so HabiBot's reconnect-with-backoff loop
 			// kicks in cleanly.
 			c.log.Warn().Err(err).Msg("Elko-side disconnect; attempting silent reconnect")
-			go c.recoverElkoConnection()
+			go c.recoverElkoConnection(connGen)
 			return
 		}
 		if len(nextLine) == 0 {
@@ -379,12 +438,20 @@ func (c *ClientSession) elkoReader(ready chan<- struct{}) {
 func (c *ClientSession) elkoWriter(ready chan<- struct{}) {
 	defer c.elkoWg.Done()
 	defer c.wg.Done()
+	connGen, connCtx, connCancel := c.elkoConnState()
+	// Release anyone waiting on this writer (see sendRawToElkoLocked).
+	defer connCancel()
 	if ready != nil {
 		ready <- struct{}{}
 	}
 	for {
 		select {
 		case outbound := <-c.elkoSendChan:
+			if outbound.connGen != 0 && outbound.connGen != connGen {
+				// Unsent entercontext from an earlier recovery pass; the
+				// current pass sends its own.
+				continue
+			}
 			// Per-message child span. Ends immediately after the write
 			// completes — we don't try to correlate with the reply at the
 			// moment because the Elko reply path is broadcast/private/reply
@@ -439,7 +506,7 @@ func (c *ClientSession) elkoWriter(ready chan<- struct{}) {
 				c.closeMutex.Unlock()
 				if !closing {
 					c.log.Warn().Err(err).Str("raw", string(msgBytes)).Msg("Elko write failed; attempting silent reconnect")
-					go c.recoverElkoConnection()
+					go c.recoverElkoConnection(connGen)
 				} else {
 					c.log.Debug().Err(err).Msg("Elko writer exiting after write error (teardown)")
 				}
@@ -451,6 +518,8 @@ func (c *ClientSession) elkoWriter(ready chan<- struct{}) {
 			observability.RecordElkoRoundTrip(sendCtx, time.Since(start).Seconds(),
 				observability.OpAttr(op))
 			span.End()
+		case <-connCtx.Done():
+			return
 		case <-c.elkoDone:
 			return
 		case <-c.done:
@@ -505,6 +574,7 @@ func (c *ClientSession) handleElkoMessage(msg *ElkoMessage) {
 
 	if *msg.Op == "make" && msg.You != nil && *msg.You {
 		// This connection's avatar has arrived - we have a Habitat session!
+		c.noteElkoRegionEntered()
 		name := msg.Obj.Name
 		mod := msg.Obj.Mods[0]
 
@@ -1466,15 +1536,28 @@ func (c *ClientSession) nextClientMsg() ([]byte, error) {
 
 func (c *ClientSession) connectToElko() error {
 	c.log.Debug().Str("elko_host", c.bridge.elkoHost).Msg("Connecting to Elko")
-	var err error
-	c.elkoConn, err = net.Dial("tcp", c.bridge.elkoHost)
+	conn, err := net.Dial("tcp", c.bridge.elkoHost)
 	if err != nil {
 		return err
 	}
+	c.closeMutex.Lock()
+	c.elkoConn = conn
+	if c.doneClosed || c.elkoForcedExit {
+		// The session ended while we were dialing. Close() may already have
+		// looked at the old elkoConn, so drop the new one here and start no
+		// goroutines. Not an error: the initial-connect callers treat an
+		// error as "Elko unreachable" and exit the whole bridge.
+		c.closeMutex.Unlock()
+		_ = conn.Close()
+		return nil
+	}
+	c.elkoConnCtx, c.elkoConnCancel = context.WithCancel(context.Background())
 	// Adds for both elkoReader and elkoWriter must happen on the launching
 	// goroutine, before they're started, to satisfy sync.WaitGroup's contract.
+	// Doing them under closeMutex also orders them before Close()'s Wait.
 	c.wg.Add(2)
 	c.elkoWg.Add(2)
+	c.closeMutex.Unlock()
 	// Per-call ready channels instead of a shared WaitGroup — reconnect
 	// cycles would otherwise have Add and a previous Wait race without
 	// explicit happens-before (race detector flags this; in pathological
@@ -1521,31 +1604,67 @@ func (c *ClientSession) reconnectToElko(immediate bool, context string) {
 // reconnect loop. On success the bridge re-enters the most recent
 // context so the in-flight region transit completes.
 //
-// Idempotent: parallel firings from elkoReader EOF and elkoWriter
-// error coalesce via the elkoRecovering guard, so we don't end up
-// with two live writer goroutines pulling from one elkoSendChan.
-func (c *ClientSession) recoverElkoConnection() {
+// Only one recovery runs at a time, so we never end up with two live
+// writer goroutines pulling from one elkoSendChan. What happens to a
+// request that arrives while one is running depends on connGen, the
+// connection that failed:
+//
+//   - An older connection: ignored. elkoReader and elkoWriter often both
+//     report the same drop, and one recovery covers both.
+//   - The current connection, i.e. the one this recovery just opened:
+//     remembered in elkoRecoveryPending, and the running recovery does
+//     another pass. Dropping this request used to strand the session: while
+//     the Elko container restarts, Docker's proxy accepts our connection and
+//     closes it at once, so the new elkoReader reported the drop before the
+//     recovery that started it had returned.
+//
+// The extra passes use no timers. They are bounded by counting: after
+// maxUnprovenElkoReconnects passes in a row without the avatar arriving in a
+// region, the session is closed so the client reconnects from scratch.
+func (c *ClientSession) recoverElkoConnection(connGen uint64) {
 	c.closeMutex.Lock()
-	if c.doneClosed || c.elkoRecovering || c.elkoForcedExit {
+	if c.doneClosed || c.elkoForcedExit || connGen != c.elkoConnGen {
+		c.closeMutex.Unlock()
+		return
+	}
+	if c.elkoRecovering {
+		c.elkoRecoveryPending = true
 		c.closeMutex.Unlock()
 		return
 	}
 	c.elkoRecovering = true
+	c.elkoConnGen++ // later reports about the failed connection are stale
 	c.closeMutex.Unlock()
-	defer func() {
-		c.closeMutex.Lock()
-		c.elkoRecovering = false
-		c.closeMutex.Unlock()
-	}()
 
-	// Tear down the current reader/writer goroutines cleanly. Close
-	// the conn so any blocked read returns, signal the writer's done
-	// channel non-blocking, wait for both to exit.
-	_ = c.elkoConn.Close()
-	select {
-	case c.elkoDone <- struct{}{}:
-	default:
+	for {
+		usable := c.recoverElkoPass()
+
+		// Check for a pending request and clear elkoRecovering in ONE critical
+		// section. A drop reported before it is seen here; a drop reported
+		// after it starts its own recovery. Neither can be lost.
+		c.closeMutex.Lock()
+		again := usable && c.elkoRecoveryPending && !c.doneClosed && !c.elkoForcedExit
+		c.elkoRecoveryPending = false
+		if !again {
+			c.elkoRecovering = false
+			c.closeMutex.Unlock()
+			return
+		}
+		c.elkoConnGen++
+		c.closeMutex.Unlock()
 	}
+}
+
+// recoverElkoPass replaces the Elko connection once and re-enters the region.
+// It returns false if the session is closing and recovery must stop. Only
+// recoverElkoConnection may call it.
+func (c *ClientSession) recoverElkoPass() bool {
+	// Tear down the current reader/writer goroutines cleanly. Tell the
+	// writer to stop, close the conn so any blocked read returns, and wait
+	// for both to exit.
+	_, _, connCancel := c.elkoConnState()
+	connCancel()
+	_ = c.elkoConn.Close()
 	c.elkoWg.Wait()
 
 	// Decide which region to re-enter. Priority:
@@ -1560,9 +1679,11 @@ func (c *ClientSession) recoverElkoConnection() {
 	//      which then loops every wanderTick.
 	//   2. nextRegion — for the binary path where enterContext hasn't
 	//      run yet (it's gated on the client's MESSAGE_DESCRIBE).
-	//   3. regionRef — steady-state recovery (no in-flight transit).
+	//   3. elkoRecoverRegion — an earlier pass tried to enter this region
+	//      but the avatar has not arrived yet.
+	//   4. regionRef — steady-state recovery (no in-flight transit).
 	//
-	// All three fields are written under c.stateMu (in
+	// All of these fields are written under c.stateMu (in
 	// handleElkoMessage / handleElkoMessageJson); read them under the
 	// same lock to keep the race detector happy and our view consistent.
 	c.stateMu.Lock()
@@ -1571,18 +1692,42 @@ func (c *ClientSession) recoverElkoConnection() {
 		region = c.nextRegion
 	}
 	if region == "" {
+		region = c.elkoRecoverRegion
+	}
+	if region == "" {
 		region = c.regionRef
 	}
+	c.elkoRecoverRegion = region
+	// A JSON client that has asked to enter (userRef is set) but has not
+	// arrived anywhere leaves us nothing to re-enter, and it will not ask
+	// again on this connection. A hatchery user is still customizing and will
+	// send its entry later.
+	entryLost := region == "" && c.jsonPassthrough && c.userRef != "" && !c.hatcheryPending
+	unproven := c.elkoUnprovenReconnects
+	c.elkoUnprovenReconnects++
 	c.stateMu.Unlock()
+
+	if entryLost {
+		c.log.Error().
+			Msg("Elko dropped before the first region entry completed; tearing down session for client to retry")
+		go c.Close()
+		return false
+	}
+	if unproven >= maxUnprovenElkoReconnects {
+		c.log.Error().Int("reconnects", unproven).Str("region", region).
+			Msg("Elko keeps dropping new connections before region entry; tearing down session for client to retry")
+		go c.Close()
+		return false
+	}
 
 	var dialErr error
 	backoff := 250 * time.Millisecond
 	for attempt := 1; attempt <= 5; attempt++ {
 		c.closeMutex.Lock()
-		bailingOut := c.doneClosed
+		bailingOut := c.doneClosed || c.elkoForcedExit
 		c.closeMutex.Unlock()
 		if bailingOut {
-			return
+			return false
 		}
 		if dialErr = c.connectToElko(); dialErr == nil {
 			c.log.Info().Int("attempt", attempt).Str("region", region).
@@ -1600,7 +1745,7 @@ func (c *ClientSession) recoverElkoConnection() {
 		c.log.Error().Err(dialErr).
 			Msg("Silent reconnect cycle exhausted; tearing down session for HabiBot to retry")
 		go c.Close()
-		return
+		return false
 	}
 
 	// Re-enter the region the bot/client was in (or moving to). For
@@ -1611,8 +1756,14 @@ func (c *ClientSession) recoverElkoConnection() {
 	// often doesn't, hence the historical "infinite region transfer"
 	// symptom.
 	if region != "" {
-		c.enterContext(region)
+		connGen, _, _ := c.elkoConnState()
+		// stateMu: the new elkoReader may already be handling Elko's answer
+		// while enterContext resets the session state.
+		c.stateMu.Lock()
+		c.enterContextOnConn(region, connGen)
+		c.stateMu.Unlock()
 	}
+	return true
 }
 
 // proxyV1Sig is the fixed prefix of a PROXY protocol v1 header line.
@@ -2136,7 +2287,25 @@ func (c *ClientSession) runJsonPassthrough() {
 // sendRawToElko queues a raw JSON line for elkoWriter to frame and write.
 // This preserves JSON-passthrough fields that ElkoMessage does not model
 // while keeping elkoWriter as the only goroutine that writes to elkoConn.
+//
+// If Elko drops first, the line stays queued for the connection that recovery
+// opens. A caller that holds stateMu must use sendRawToElkoLocked instead.
 func (c *ClientSession) sendRawToElko(line []byte) error {
+	return c.sendRawToElkoUntil(line, nil)
+}
+
+// sendRawToElkoLocked is sendRawToElko for callers holding stateMu, including
+// elkoReader's message handlers. It gives up when the current connection's
+// writer stops: recovery needs stateMu and waits for elkoReader to exit, so
+// waiting here for the next connection would deadlock.
+func (c *ClientSession) sendRawToElkoLocked(line []byte) error {
+	_, connCtx, _ := c.elkoConnState()
+	return c.sendRawToElkoUntil(line, connCtx.Done())
+}
+
+// sendRawToElkoUntil queues line and waits for it to be written, giving up if
+// connDone closes. A nil connDone never does.
+func (c *ClientSession) sendRawToElkoUntil(line []byte, connDone <-chan struct{}) error {
 	raw := append([]byte(nil), line...)
 	writeDone := make(chan error, 1)
 	msg := &outboundElkoMessage{
@@ -2145,6 +2314,8 @@ func (c *ClientSession) sendRawToElko(line []byte) error {
 	}
 	select {
 	case c.elkoSendChan <- msg:
+	case <-connDone:
+		return fmt.Errorf("elko connection dropped")
 	case <-c.elkoDone:
 		return fmt.Errorf("elko writer closed")
 	case <-c.done:
@@ -2153,6 +2324,8 @@ func (c *ClientSession) sendRawToElko(line []byte) error {
 	select {
 	case err := <-writeDone:
 		return err
+	case <-connDone:
+		return fmt.Errorf("elko connection dropped before raw message was written")
 	case <-c.elkoDone:
 		return fmt.Errorf("elko writer closed before raw message was written")
 	case <-c.done:
@@ -2173,7 +2346,7 @@ func (c *ClientSession) sendHatcheryStateToHabiproxy(state string) error {
 	if err != nil {
 		return err
 	}
-	return c.sendRawToElko(bytes)
+	return c.sendRawToElkoLocked(bytes)
 }
 
 // sendOpToElko marshals a minimal ElkoMessage (to/op) to JSON and forwards
@@ -2185,7 +2358,7 @@ func (c *ClientSession) sendOpToElko(to, op string) error {
 	if err != nil {
 		return err
 	}
-	return c.sendRawToElko(bytes)
+	return c.sendRawToElkoLocked(bytes)
 }
 
 // handleElkoMessageJson relays an Elko message to a JSON-passthrough
@@ -2234,6 +2407,7 @@ func (c *ClientSession) handleElkoMessageJson(raw []byte, msg *ElkoMessage) {
 	}
 
 	if msg.Op != nil && *msg.Op == "make" && msg.You != nil && *msg.You {
+		c.noteElkoRegionEntered()
 		c.waitingForAvatarContents = true
 		c.regionRef = ""
 		if msg.To != nil {
@@ -2663,6 +2837,12 @@ func (c *ClientSession) handleClientMessage(data []byte) {
 }
 
 func (c *ClientSession) enterContext(context string) {
+	c.enterContextOnConn(context, 0)
+}
+
+// enterContextOnConn is enterContext with the entercontext message tied to one
+// Elko connection (see outboundElkoMessage.connGen); 0 means any connection.
+func (c *ClientSession) enterContextOnConn(context string, connGen uint64) {
 	c.log.Debug().Str("context", context).Msg("Entering context")
 	// This avatar is now TRANSITING into a region. Mark its global latch so every session holds
 	// its makes INVISIBLE until it appears. Cleared on the region's `ready` (above). A deghost
@@ -2674,7 +2854,7 @@ func (c *ClientSession) enterContext(context string) {
 		Context: &context,
 		User:    &c.userRef,
 	}
-	c.elkoSendChan <- &outboundElkoMessage{msg: enterContextMsg}
+	c.elkoSendChan <- &outboundElkoMessage{msg: enterContextMsg, connGen: connGen}
 	if len(context) == 0 {
 		c.replySeq = PHANTOM_REQUEST
 	}
@@ -2844,8 +3024,13 @@ func (c *ClientSession) Close() {
 	// from a mid-session one. closeChannels also signals elkoWriter via
 	// its select, which lets it exit without depending on conn close.
 	c.closeChannels()
-	if c.elkoConn != nil {
-		_ = c.elkoConn.Close()
+	// Read under closeMutex: recovery may be swapping elkoConn right now. If
+	// it swaps after this, connectToElko sees doneClosed and closes the new one.
+	c.closeMutex.Lock()
+	elkoConn := c.elkoConn
+	c.closeMutex.Unlock()
+	if elkoConn != nil {
+		_ = elkoConn.Close()
 	}
 	if c.clientConn != nil {
 		_ = c.clientConn.Close()
