@@ -142,6 +142,7 @@ If you'd like to contribute to NeoHabitat, there are plenty of great opportuniti
   - **[Run your own server](docs/run-your-own-server.md)** — the full stack (Elko + `bridge_v2` + web clients + bots) via Docker Compose.
   - [The web client](docs/webclient.md) and its [design doc](webclient/DESIGN.md).
   - [PROTOCOL.md](PROTOCOL.md) — the Habitat/Elko wire protocol reference.
+  - [Dependency policy](docs/dependency-policy.md) — why the MongoDB driver stays on 7.x, and when to upgrade it.
   - [Developer Wiki](https://github.com/frandallfarmer/neohabitat/wiki/Developers-Documentation)
 
 In-repo clients and libraries (besides the elko server in `src/` and the Go `bridge_v2/`):
