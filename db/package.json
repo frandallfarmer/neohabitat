@@ -11,7 +11,7 @@
     "mongodb": "^7.10",
     "walk": "^2.3.9",
     "winston": "^3.19.0",
-    "yargs": "^18.2.0"
+    "yargs": "^18.2.1"
   },
   "scripts": {
     "convertClientDataToJava": "node convertClientDataToJava.js",
