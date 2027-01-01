@@ -1,15 +1,20 @@
 version: 2
 updates:
+  # mongodb stays on 7.x in /pushserver, /habibots and /db unless a security fix
+  # requires an upgrade: see docs/dependency-policy.md. Don't add an `ignore`
+  # rule for it; that could also suppress security updates.
   - package-ecosystem: "npm"
     directory: "/pushserver"
     schedule:
       interval: "weekly"
 
+  # mongodb stays on 7.x: see docs/dependency-policy.md
   - package-ecosystem: "npm"
     directory: "/habibots"
     schedule:
       interval: "weekly"
 
+  # mongodb stays on 7.x: see docs/dependency-policy.md
   - package-ecosystem: "npm"
     directory: "/db"
     schedule:
